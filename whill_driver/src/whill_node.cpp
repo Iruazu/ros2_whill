@@ -60,6 +60,21 @@ void WhillNode::Initialize()
   set_battery_saving_srv_ = this->create_service<whill_msgs::srv::SetBatterySaving>(
     "/whill/set_battery_saving_srv", std::bind(&WhillNode::OnSetBatterySavingSrv, this, _1, _2, _3));
 
+  // Wake up the WHILL communication subsystem before requesting state data.
+  // On Model CR2, StartSendingData alone produces no response from a freshly
+  // powered-on chair — SetPower must be sent first (per spec section 5).
+  // The double-send mirrors OnSetPowerSrv's retry pattern.
+  whill_->SetPowerOn();
+  usleep(10000);
+  whill_->SetPowerOn();
+  usleep(2000);
+
+  // SetPower flips the chair into host-control mode, which silently disables
+  // the body joystick. Re-enable it so the stick still drives the chair when
+  // no ROS controller is publishing.
+  whill_->SendSetJoystickCommandWithLocal();
+  usleep(2000);
+
   // start sending WHILL State Dataset1
   whill_->SendStartSendingDataCommand(
     publish_interval_ms, model_cr2::kDatasetNumber1,
