@@ -8,11 +8,25 @@
   <license>MIT</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- format 3 <depend> で build/exec を統合 (M4R-1 で touched 機に一括モダナイズ).
+       sensor_msgs / geometry_msgs は CMakeLists.txt の find_package と
+       whill_node.hpp の include に対応する実依存だが package.xml で未宣言
+       だったので、ここで明示する。std_msgs / whill_msgs は exec_depend
+       漏れだったため <depend> 化でランタイム解決も担保する。
+       angles / nav_msgs / tf2 / tf2_geometry_msgs は M4R-1 で追加した
+       /whill/odom publisher の依存 (shortest_angular_distance / Odometry /
+       Quaternion 構築と tf2::toMsg ヘルパ)。 -->
   <depend>rclcpp</depend>
-  <build_depend>rclcpp_components</build_depend>
-  <build_depend>std_msgs</build_depend>
-  <build_depend>whill_msgs</build_depend>
-  <exec_depend>rclcpp_components</exec_depend>
+  <depend>rclcpp_components</depend>
+  <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>whill_msgs</depend>
+  <depend>angles</depend>
+  <depend>tf2</depend>
+  <depend>tf2_geometry_msgs</depend>
 
   <export>
     <build_type>ament_cmake</build_type>
