@@ -9,6 +9,7 @@
 #include "whill_driver/whill_node.hpp"
 
 #include <chrono>
+#include <cmath>
 
 using namespace std::chrono_literals;
 using namespace std::placeholders;
@@ -26,6 +27,19 @@ const std::string kDefaultPortName = "/dev/ttyUSB0";
  */
 constexpr uint16_t kDefaulPpublishIntervalMs = 500;
 
+// Wheel geometry constants for differential-drive odometry.
+// Sources:
+//   - kWheelRadius: 0.1325 m rolling radius from the WHILL Model CR2 URDF
+//     (whill_model_cr2.urdf, cylinder geom for left_wheel/right_wheel).
+//   - kTread: 0.496 m, matching the legacy comment at whill_node.cpp:115
+//     where the cmd_vel angular conversion already bakes in this tread.
+// Issue #30 adopted both as the working constants pending the M4R-3
+// real-machine 1 m straight-line measurement.
+// Kept here (not in the header) because they are an implementation detail
+// of OnStatesModelCr2Timer() and are not part of the node's public API.
+constexpr double kWheelRadius = 0.1325;  // [m]
+constexpr double kTread = 0.496;         // [m]
+
 void WhillNode::Initialize()
 {
   // load parameters
@@ -37,9 +51,21 @@ void WhillNode::Initialize()
   int publish_interval_ms = get_parameter("publish_interval_ms").as_int();
   auto publish_duration = std::chrono::duration<double, std::milli>(publish_interval_ms);
 
+  // Frame ids for /whill/odom. Defaults follow REP-105: the odom frame is
+  // continuous (this publisher's output) and base_link is the rigid robot
+  // body. Override via parameter when running in a namespaced/multi-robot
+  // setup.
+  declare_parameter("odom_frame_id", std::string("odom"));
+  declare_parameter("base_frame_id", std::string("base_link"));
+  odom_frame_id_ = get_parameter("odom_frame_id").as_string();
+  base_frame_id_ = get_parameter("base_frame_id").as_string();
+
   // publish
   states_model_cr2_pub_ = this->create_publisher<whill_msgs::msg::ModelCr2State>(
     "/whill/states/model_cr2", 10);
+  // Depth 10 mirrors the raw-state publisher above. /whill/odom feeds an
+  // EKF which only needs recent samples, so a small queue is appropriate.
+  odom_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("/whill/odom", 10);
   states_model_cr2_timer_ =
     this->create_wall_timer(publish_duration, std::bind(&WhillNode::OnStatesModelCr2Timer, this));
 
@@ -102,6 +128,121 @@ void WhillNode::OnStatesModelCr2Timer()
   auto msg = std::make_shared<whill_msgs::msg::ModelCr2State>();
   if (whill_->ReceiveDataset1(msg) < 1) {return;}
   states_model_cr2_pub_->publish(*msg);
+
+  // Compute differential-drive odometry from motor angle deltas.
+  //
+  // Why angle-based and not speed-based:
+  //   The Dataset1 stream arrives at roughly 2-3 Hz in practice and the
+  //   motor_speed field is quantised to 0.004 km/h. Integrating speed at
+  //   that cadence gives noisy results. The motor_angle fields, by
+  //   contrast, are direct encoder readings and stay accurate across
+  //   slow updates -- differentiating them locally is more robust.
+  //
+  // Why wrap-aware differencing:
+  //   right_motor_angle / left_motor_angle wrap inside [-pi, pi] (observed
+  //   ~3 wraps in ~2 m of straight travel during the Issue #30 dataset).
+  //   A naive (curr - prev) jumps by ~2*pi at every wrap, which would
+  //   translate into a several-metre teleport. angles::shortest_angular_
+  //   distance() returns the signed minimum-magnitude difference and
+  //   handles the wrap transparently.
+  //
+  // Why the right wheel is negated:
+  //   Empirical check on the real chair (Issue #30, 2026-06-14): moving
+  //   forward decreases right_motor_angle and increases left_motor_angle.
+  //   angles::shortest_angular_distance(prev, curr) returns (curr - prev)
+  //   in the small-step regime, so the raw deltas come out negative on
+  //   the right and positive on the left. Flipping the right-wheel delta
+  //   makes both wheels positive on forward motion. This in turn keeps
+  //   the angular-velocity formula (v_right - v_left) / TREAD aligned
+  //   with REP-103: on a left turn the right wheel travels farther on
+  //   the outer arc, so v_right > v_left, giving a positive yaw rate
+  //   (CCW about +z).
+  const auto now = this->now();
+
+  if (!has_prev_state_) {
+    // Seed the previous-sample cache. We cannot compute a delta yet,
+    // and integrating from a zero baseline would attribute the entire
+    // initial angle as motion since boot.
+    prev_right_angle_ = msg->right_motor_angle;
+    prev_left_angle_ = msg->left_motor_angle;
+    prev_stamp_ = now;
+    has_prev_state_ = true;
+    return;
+  }
+
+  const double dt = (now - prev_stamp_).seconds();
+  // Guard against pathological dt: negative dt would happen if the system
+  // clock jumped backwards; dt > 1.0 s typically means a serial-read stall
+  // during which encoders may have travelled multiple wraps that we cannot
+  // disambiguate. In both cases, re-seed and skip this sample rather than
+  // emit a wildly wrong velocity.
+  if (dt <= 0.0 || dt > 1.0) {
+    prev_right_angle_ = msg->right_motor_angle;
+    prev_left_angle_ = msg->left_motor_angle;
+    prev_stamp_ = now;
+    return;
+  }
+
+  const double d_right = -angles::shortest_angular_distance(
+    prev_right_angle_, msg->right_motor_angle);
+  const double d_left = angles::shortest_angular_distance(
+    prev_left_angle_, msg->left_motor_angle);
+
+  // angle/s -> wheel-contact m/s. WHEEL_RADIUS is the rolling radius
+  // (URDF nominal); the M4R-3 1 m straight-line test will refine it.
+  const double v_right_mps = (d_right / dt) * kWheelRadius;
+  const double v_left_mps = (d_left / dt) * kWheelRadius;
+
+  const double v_linear = 0.5 * (v_right_mps + v_left_mps);
+  const double v_angular = (v_right_mps - v_left_mps) / kTread;
+
+  // Yaw integration first, then translate along the new heading. Using
+  // the post-integration heading (Euler step on yaw) is a known small
+  // bias for slow rotations but is simpler and matches what the legacy
+  // noetic stack used; the EKF downstream will absorb the bias against
+  // IMU yaw rate.
+  yaw_ += v_angular * dt;
+  yaw_ = angles::normalize_angle(yaw_);
+  x_ += v_linear * std::cos(yaw_) * dt;
+  y_ += v_linear * std::sin(yaw_) * dt;
+
+  nav_msgs::msg::Odometry odom;
+  odom.header.stamp = now;
+  odom.header.frame_id = odom_frame_id_;
+  odom.child_frame_id = base_frame_id_;
+
+  odom.pose.pose.position.x = x_;
+  odom.pose.pose.position.y = y_;
+  odom.pose.pose.position.z = 0.0;
+
+  tf2::Quaternion q;
+  q.setRPY(0.0, 0.0, yaw_);
+  odom.pose.pose.orientation = tf2::toMsg(q);
+
+  odom.twist.twist.linear.x = v_linear;
+  odom.twist.twist.angular.z = v_angular;
+
+  // Covariance: full tuning is deferred to M4R-3 once the 1 m straight-
+  // line test fixes WHEEL_RADIUS / TREAD. For now we set only the
+  // diagonal entries that the EKF will actually consume (x, y, yaw for
+  // pose; vx, vy, vyaw for twist) to a small-but-nonzero value. Leaving
+  // them all at zero would cause robot_localization to treat the
+  // measurement as exact and accept large jumps; 0.01 communicates
+  // "measurement exists but precision unknown" and lets the EKF defer
+  // to IMU where appropriate. Cross-correlations are deliberately left
+  // at zero.
+  odom.pose.covariance[0] = 0.01;   // x
+  odom.pose.covariance[7] = 0.01;   // y
+  odom.pose.covariance[35] = 0.01;  // yaw
+  odom.twist.covariance[0] = 0.01;   // vx
+  odom.twist.covariance[7] = 0.01;   // vy
+  odom.twist.covariance[35] = 0.01;  // vyaw
+
+  odom_pub_->publish(odom);
+
+  prev_right_angle_ = msg->right_motor_angle;
+  prev_left_angle_ = msg->left_motor_angle;
+  prev_stamp_ = now;
 }
 
 void WhillNode::OnControllerJoy(const sensor_msgs::msg::Joy::SharedPtr joy)

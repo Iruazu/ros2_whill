@@ -12,6 +12,11 @@ find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(whill_msgs REQUIRED)
+# Added for the /whill/odom publisher (M4R-1).
+find_package(angles REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_geometry_msgs REQUIRED)
 
 include_directories(include
   ${whill_msgs_INCLUDE_DIRS}
@@ -31,6 +36,10 @@ ament_target_dependencies(whill
   sensor_msgs
   geometry_msgs
   whill_msgs
+  angles
+  nav_msgs
+  tf2
+  tf2_geometry_msgs
 )
 
 add_library(whill_node SHARED
@@ -49,6 +58,10 @@ ament_target_dependencies(whill_node
   sensor_msgs
   geometry_msgs
   "whill_msgs"
+  angles
+  nav_msgs
+  tf2
+  tf2_geometry_msgs
 )
 rclcpp_components_register_nodes(whill_node "whill_driver::WhillNode")
 
